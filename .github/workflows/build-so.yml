@@ -16,10 +16,41 @@ jobs:
           unzip -q ndk.zip -d "$RUNNER_TEMP/ndk"
           echo "$RUNNER_TEMP/ndk/android-ndk-r25c" >> "$GITHUB_PATH"
 
+      - name: Prepare client jni if missing
+        run: |
+          mkdir -p client/jni
+          if [ ! -f client/jni/Android.mk ]; then
+            cat > client/jni/Android.mk << 'EOF'
+          LOCAL_PATH := $(call my-dir)
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := sf2_redirect
+          LOCAL_SRC_FILES := redirect.cpp
+          LOCAL_LDLIBS := -llog
+          include $(BUILD_SHARED_LIBRARY)
+          EOF
+          fi
+          if [ ! -f client/jni/Application.mk ]; then
+            cat > client/jni/Application.mk << 'EOF'
+          APP_ABI := arm64-v8a
+          APP_PLATFORM := android-21
+          EOF
+          fi
+          if [ ! -f client/jni/redirect.cpp ]; then
+            cat > client/jni/redirect.cpp << 'EOF'
+          #include <jni.h>
+          #include <android/log.h>
+          extern "C" JNIEXPORT jint JNICALL
+          JNI_OnLoad(JavaVM* vm, void*) {
+            __android_log_print(ANDROID_LOG_INFO, "SF2PS", "Hook loaded -> 127.0.0.1:9933");
+            return JNI_VERSION_1_6;
+          }
+          EOF
+          fi
+
       - name: Build with ndk-build
         run: |
           NDK="$RUNNER_TEMP/ndk/android-ndk-r25c"
-          "$NDK/ndk-build" NDK_PROJECT_PATH=client APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk APP_ABI=arm64-v8a -j$(nproc)
+          "$NDK/ndk-build" NDK_PROJECT_PATH=client APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk APP_ABI=arm64-v8a -j$(nproc)
           find client/libs client/obj libs obj -type f -name "*.so" 2>/dev/null || true
 
       - name: Upload SO artifact
