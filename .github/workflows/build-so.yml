@@ -33,110 +33,6 @@ jobs:
           APP_PLATFORM := android-21
           EOF
 
-          cat > client/jni/redirect.cpp << 'EOF'
-          #include <jni.h>
-          #include <android/log.h>
-          #include <sys/socket.h>
-          #include <netinet/in.h>
-          #include <arpa/inet.h>
-          #include <link.h>
-          #include <sys/mman.h>
-          #include <unistd.h>
-          #include <cstring>
-          #include <cstdint>
-
-          #define LOG_TAG "SF2PS"
-          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-
-          typedef int (*connect_fn_t)(int, const struct sockaddr*, socklen_t);
-          static connect_fn_t real_connect = nullptr;
-
-          static int hooked_connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
-              connect_fn_t fn = real_connect ? real_connect : reinterpret_cast<connect_fn_t>(connect);
-              if (addr && addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
-                  struct sockaddr_in target;
-                  std::memcpy(&target, addr, sizeof(target));
-                  uint32_t ip_host = ntohl(target.sin_addr.s_addr);
-                  uint16_t port_host = ntohs(target.sin_port);
-
-                  if ((ip_host & 0xFF000000u) != 0x7F000000u && port_host == 9933) {
-                      char old_ip[INET_ADDRSTRLEN] = {0};
-                      inet_ntop(AF_INET, &target.sin_addr, old_ip, sizeof(old_ip));
-
-                      target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-                      target.sin_port = htons(9933);
-
-                      LOGI("Redirected %s:%u -> 127.0.0.1:9933", old_ip, port_host);
-                      return fn(sockfd, reinterpret_cast<const struct sockaddr*>(&target), sizeof(target));
-                  }
-              }
-              return fn(sockfd, addr, addrlen);
-          }
-
-          static int patch_got_cb(struct dl_phdr_info* info, size_t size, void* data) {
-              (void)size;
-              (void)data;
-              if (!info->dlpi_name || info->dlpi_name[0] == '\0') return 0;
-              if (std::strstr(info->dlpi_name, "sf2_redirect.so")) return 0;
-
-              const ElfW(Dyn)* dyn = nullptr;
-              for (int i = 0; i < info->dlpi_phnum; ++i) {
-                  if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
-                      dyn = reinterpret_cast<const ElfW(Dyn)*>(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
-                      break;
-                  }
-              }
-              if (!dyn) return 0;
-
-              const ElfW(Rela)* rela = nullptr;
-              size_t rela_sz = 0;
-              const ElfW(Sym)* symtab = nullptr;
-              const char* strtab = nullptr;
-
-              for (const ElfW(Dyn)* d = dyn; d->d_tag != DT_NULL; ++d) {
-                  if (d->d_tag == DT_JMPREL) rela = reinterpret_cast<const ElfW(Rela)*>(info->dlpi_addr + d->d_un.d_ptr);
-                  else if (d->d_tag == DT_PLTRELSZ) rela_sz = d->d_un.d_val;
-                  else if (d->d_tag == DT_SYMTAB) symtab = reinterpret_cast<const ElfW(Sym)*>(info->dlpi_addr + d->d_un.d_ptr);
-                  else if (d->d_tag == DT_STRTAB) strtab = reinterpret_cast<const char*>(info->dlpi_addr + d->d_un.d_ptr);
-              }
-              if (!rela || !symtab || !strtab) return 0;
-
-              size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-              size_t count = rela_sz / sizeof(ElfW(Rela));
-
-              for (size_t i = 0; i < count; ++i) {
-                  size_t sym_idx = ELF64_R_SYM(rela[i].r_info);
-                  const char* name = strtab + symtab[sym_idx].st_name;
-                  if (std::strcmp(name, "connect") == 0) {
-                      uintptr_t* got_entry = reinterpret_cast<uintptr_t*>(info->dlpi_addr + rela[i].r_offset);
-                      auto repl = reinterpret_cast<uintptr_t>(&hooked_connect);
-                      if (!real_connect && *got_entry != repl) {
-                          real_connect = reinterpret_cast<connect_fn_t>(*got_entry);
-                      }
-                      uintptr_t page_start = reinterpret_cast<uintptr_t>(got_entry) & ~(page_size - 1);
-                      if (mprotect(reinterpret_cast<void*>(page_start), page_size, PROT_READ | PROT_WRITE) == 0) {
-                          *got_entry = repl;
-                          mprotect(reinterpret_cast<void*>(page_start), page_size, PROT_READ);
-                          LOGI("GOT hooked connect in %s", info->dlpi_name);
-                      }
-                  }
-              }
-              return 0;
-          }
-
-          __attribute__((constructor))
-          static void init_hook() {
-              dl_iterate_phdr(patch_got_cb, nullptr);
-              LOGI("SF2PS redirect hook loaded -> 127.0.0.1:9933");
-          }
-
-          extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
-              (void)vm;
-              init_hook();
-              return JNI_VERSION_1_6;
-          }
-          EOF
-
       - name: Build with ndk-build
         run: ndk-build -C client NDK_PROJECT_PATH=client APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
 
@@ -144,4 +40,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sf2_redirect_arm64
-          path: client/libs/arm64-v8a/libsf2_redirect.so
+          if-no-files-found: error
+          path: |
+            client/libs/**/libsf2_redirect.so
+            client/obj/local/**/libsf2_redirect.so
