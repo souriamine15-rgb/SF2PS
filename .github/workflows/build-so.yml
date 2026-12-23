@@ -10,19 +10,21 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Android NDK
-        uses: android-actions/setup-ndk@v2
-        with:
-          ndk-version: r25c
-          add-to-path: true
+      - name: Install Android NDK r25c
+        run: |
+          curl -fsSL https://dl.google.com/android/repository/android-ndk-r25c-linux.zip -o ndk.zip
+          unzip -q ndk.zip -d "$RUNNER_TEMP/ndk"
+          echo "$RUNNER_TEMP/ndk/android-ndk-r25c" >> "$GITHUB_PATH"
 
       - name: Build with ndk-build
         run: |
-          ndk-build NDK_PROJECT_PATH=client APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk APP_ABI=arm64-v8a -j$(nproc)
+          NDK="$RUNNER_TEMP/ndk/android-ndk-r25c"
+          "$NDK/ndk-build" NDK_PROJECT_PATH=client APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk APP_ABI=arm64-v8a -j$(nproc)
           find client/libs client/obj libs obj -type f -name "*.so" 2>/dev/null || true
 
       - name: Upload SO artifact
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: sf2-redirect-so
           path: |
