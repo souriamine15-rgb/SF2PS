@@ -138,7 +138,7 @@ jobs:
           EOF
 
       - name: Build with ndk-build
-        run: ndk-build -C client NDK_PROJECT_PATH=client APP_BUILD_SCRIPT=client/jni/Android.mk
+        run: ndk-build -C client NDK_PROJECT_PATH=client APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
