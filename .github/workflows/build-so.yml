@@ -16,41 +16,85 @@ jobs:
           unzip -q ndk.zip -d "$RUNNER_TEMP/ndk"
           echo "$RUNNER_TEMP/ndk/android-ndk-r25c" >> "$GITHUB_PATH"
 
-      - name: Prepare client jni if missing
+      - name: Prepare client jni
         run: |
           mkdir -p client/jni
-          if [ ! -f client/jni/Android.mk ]; then
-            cat > client/jni/Android.mk << 'EOF'
+          cat > client/jni/Android.mk << 'EOF'
           LOCAL_PATH := $(call my-dir)
           include $(CLEAR_VARS)
           LOCAL_MODULE := sf2_redirect
           LOCAL_SRC_FILES := redirect.cpp
-          LOCAL_LDLIBS := -llog
+          LOCAL_LDLIBS := -llog -ldl
           include $(BUILD_SHARED_LIBRARY)
           EOF
-          fi
-          if [ ! -f client/jni/Application.mk ]; then
-            cat > client/jni/Application.mk << 'EOF'
+
+          cat > client/jni/Application.mk << 'EOF'
           APP_ABI := arm64-v8a
           APP_PLATFORM := android-21
           EOF
-          fi
-          if [ ! -f client/jni/redirect.cpp ]; then
-            cat > client/jni/redirect.cpp << 'EOF'
+
+          cat > client/jni/redirect.cpp << 'EOF'
           #include <jni.h>
           #include <android/log.h>
+          #include <sys/socket.h>
+          #include <netinet/in.h>
+          #include <arpa/inet.h>
+          #include <dlfcn.h>
+          #include <unistd.h>
+          #include <cstring>
+
+          #define LOG_TAG "SF2PS"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+
+          typedef int (*connect_fn_t)(int, const struct sockaddr*, socklen_t);
+          static connect_fn_t real_connect = nullptr;
+
+          static connect_fn_t get_real_connect() {
+            if (!real_connect) {
+              real_connect = reinterpret_cast<connect_fn_t>(dlsym(RTLD_NEXT, "connect"));
+            }
+            return real_connect;
+          }
+
+          extern "C" int connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
+            connect_fn_t orig = get_real_connect();
+            if (!addr || !orig) {
+              return orig ? orig(sockfd, addr, addrlen) : -1;
+            }
+
+            if (addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
+              struct sockaddr_in target;
+              std::memcpy(&target, addr, sizeof(target));
+
+              uint32_t ip_host = ntohl(target.sin_addr.s_addr);
+              uint16_t port_host = ntohs(target.sin_port);
+
+              // لا نعيد توجيه loopback نفسه لتفادي حلقة لا نهائية
+              if ((ip_host & 0xFF000000u) != 0x7F000000u) {
+                char old_ip[INET_ADDRSTRLEN] = {0};
+                inet_ntop(AF_INET, &target.sin_addr, old_ip, sizeof(old_ip));
+
+                target.sin_addr.s_addr = htonl(0x7F000001u); // 127.0.0.1
+                target.sin_port = htons(9933);
+
+                LOGI("Redirected %s:%u -> 127.0.0.1:9933", old_ip, port_host);
+                return orig(sockfd, reinterpret_cast<const struct sockaddr*>(&target), sizeof(target));
+              }
+            }
+
+            return orig(sockfd, addr, addrlen);
+          }
+
           extern "C" JNIEXPORT jint JNICALL
           JNI_OnLoad(JavaVM* vm, void*) {
-            __android_log_print(ANDROID_LOG_INFO, "SF2PS", "Hook loaded -> 127.0.0.1:9933");
+            LOGI("SF2PS redirect hook loaded -> 127.0.0.1:9933");
             return JNI_VERSION_1_6;
           }
           EOF
-          fi
 
       - name: Build with ndk-build
         run: |
           NDK="$RUNNER_TEMP/ndk/android-ndk-r25c"
-          ls -la client/jni
           "$NDK/ndk-build" \
             NDK_PROJECT_PATH="$PWD/client" \
             APP_BUILD_SCRIPT="$PWD/client/jni/Android.mk" \
