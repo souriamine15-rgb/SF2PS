@@ -43,6 +43,7 @@ jobs:
           #include <sys/mman.h>
           #include <unistd.h>
           #include <cstring>
+          #include <cstdint>
 
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SF2PS", __VA_ARGS__)
           using connect_t = int (*)(int, const struct sockaddr*, socklen_t);
@@ -99,11 +100,12 @@ jobs:
       - name: Build with ndk-build
         run: ndk-build -C client NDK_PROJECT_PATH=client APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
 
+      - name: Find built so
+        run: find . -name "libsf2_redirect.so" -maxdepth 6
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: sf2_redirect_arm64
           if-no-files-found: error
-          path: |
-            client/libs/**/libsf2_redirect.so
-            client/obj/local/**/libsf2_redirect.so
+          path: "**/libsf2_redirect.so"
