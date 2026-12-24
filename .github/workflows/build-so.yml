@@ -18,8 +18,8 @@ jobs:
 
       - name: Prepare client jni
         run: |
-          mkdir -p client/jni
-          cat > client/jni/Android.mk << 'EOF'
+          mkdir -p "$GITHUB_WORKSPACE/client/jni"
+          cat > "$GITHUB_WORKSPACE/client/jni/Android.mk" << 'EOF'
           LOCAL_PATH := $(call my-dir)
           include $(CLEAR_VARS)
           LOCAL_MODULE := sf2_redirect
@@ -28,19 +28,20 @@ jobs:
           include $(BUILD_SHARED_LIBRARY)
           EOF
 
-          cat > client/jni/Application.mk << 'EOF'
+          cat > "$GITHUB_WORKSPACE/client/jni/Application.mk" << 'EOF'
           APP_ABI := arm64-v8a
           APP_PLATFORM := android-21
           APP_STL := c++_static
           EOF
 
-          cat > client/jni/redirect.cpp << 'EOF'
+          cat > "$GITHUB_WORKSPACE/client/jni/redirect.cpp" << 'EOF'
           #include <android/log.h>
           #include <arpa/inet.h>
           #include <cstdint>
           #include <cstring>
           #include <dlfcn.h>
           #include <elf.h>
+          #include <jni.h>
           #include <link.h>
           #include <netinet/in.h>
           #include <sys/mman.h>
@@ -142,10 +143,16 @@ jobs:
           EOF
 
       - name: Build with ndk-build
-        run: ndk-build -C client NDK_PROJECT_PATH=client APP_BUILD_SCRIPT=client/jni/Android.mk NDK_APPLICATION_MK=client/jni/Application.mk
+        run: |
+          ndk-build \
+            -C "$GITHUB_WORKSPACE/client" \
+            NDK_PROJECT_PATH="$GITHUB_WORKSPACE/client" \
+            APP_BUILD_SCRIPT="$GITHUB_WORKSPACE/client/jni/Android.mk" \
+            NDK_APPLICATION_MK="$GITHUB_WORKSPACE/client/jni/Application.mk" \
+            APP_PLATFORM=android-21
 
       - name: Find built so
-        run: find . -name "libsf2_redirect.so" -maxdepth 6
+        run: find "$GITHUB_WORKSPACE" -name "libsf2_redirect.so" -maxdepth 6
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -157,13 +164,13 @@ jobs:
       - name: Link libsf2_redirect.so into libmain.so
         run: |
           sudo apt-get update && sudo apt-get install -y patchelf binutils
-          SO_PATH=$(find . -name "libsf2_redirect.so" -maxdepth 6 | head -n 1)
+          SO_PATH=$(find "$GITHUB_WORKSPACE" -name "libsf2_redirect.so" -maxdepth 6 | head -n 1)
           echo "Found SO: $SO_PATH"
-          patchelf --set-rpath '$ORIGIN' libmain.so
-          if ! readelf -d libmain.so | grep -q "libsf2_redirect.so"; then
-            patchelf --add-needed libsf2_redirect.so libmain.so
+          patchelf --set-rpath '$ORIGIN' "$GITHUB_WORKSPACE/libmain.so"
+          if ! readelf -d "$GITHUB_WORKSPACE/libmain.so" | grep -q "libsf2_redirect.so"; then
+            patchelf --add-needed libsf2_redirect.so "$GITHUB_WORKSPACE/libmain.so"
           fi
-          readelf -d libmain.so | grep NEEDED
+          readelf -d "$GITHUB_WORKSPACE/libmain.so" | grep NEEDED
 
       - name: Upload patched libmain
         uses: actions/upload-artifact@v4
