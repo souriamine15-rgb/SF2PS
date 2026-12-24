@@ -109,3 +109,18 @@ jobs:
           name: sf2_redirect_arm64
           if-no-files-found: error
           path: "**/libsf2_redirect.so"
+      - name: Link libsf2_redirect.so into libmain.so
+        run: |
+          sudo apt-get update && sudo apt-get install -y patchelf
+          SO_PATH=$(find . -name "libsf2_redirect.so" -maxdepth 6 | head -n 1)
+          echo "Found SO: $SO_PATH"
+          patchelf --set-rpath '$ORIGIN' libmain.so
+          patchelf --add-needed libsf2_redirect.so libmain.so
+          readelf -d libmain.so | grep NEEDED
+
+      - name: Upload patched libmain
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmain_patched
+          if-no-files-found: error
+          path: libmain.so
