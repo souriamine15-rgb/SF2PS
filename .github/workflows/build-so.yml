@@ -10,8 +10,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install Android NDK r25c
+      - name: Install Android NDK r25c and patchelf
         run: |
+          sudo apt-get update -y && sudo apt-get install -y patchelf
           curl -fsSL https://dl.google.com/android/repository/android-ndk-r25c-linux.zip -o ndk.zip
           unzip -q ndk.zip -d "$RUNNER_TEMP/ndk"
           echo "$RUNNER_TEMP/ndk/android-ndk-r25c" >> "$GITHUB_PATH"
@@ -35,104 +36,59 @@ jobs:
           EOF
 
           cat > "$GITHUB_WORKSPACE/client/jni/redirect.cpp" << 'EOF'
-          #include <android/log.h>
-          #include <arpa/inet.h>
-          #include <cstdint>
-          #include <cstring>
-          #include <dlfcn.h>
-          #include <elf.h>
           #include <jni.h>
-          #include <link.h>
-          #include <netinet/in.h>
-          #include <sys/mman.h>
+          #include <android/log.h>
           #include <sys/socket.h>
-          #include <unistd.h>
+          #include <netinet/in.h>
+          #include <arpa/inet.h>
+          #include <dlfcn.h>
+          #include <cstring>
+          #include <cstdint>
 
-          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SF2PS", __VA_ARGS__)
+          #define LOG_TAG "SF2PS"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
           using connect_t = int (*)(int, const struct sockaddr*, socklen_t);
           static connect_t real_connect = nullptr;
 
           static connect_t get_real_connect() {
-            if (real_connect) {
-              return real_connect;
-            }
-            void* sym = dlsym(RTLD_NEXT, "connect");
-            if (sym) {
-              real_connect = reinterpret_cast<connect_t>(sym);
+            if (!real_connect) {
+              void* sym = dlsym(RTLD_NEXT, "connect");
+              if (sym) {
+                real_connect = reinterpret_cast<connect_t>(sym);
+              }
             }
             return real_connect;
           }
 
-          static int hooked_connect(int fd, const struct sockaddr* addr, socklen_t len) {
-            auto fn = get_real_connect();
-            if (addr && addr->sa_family == AF_INET && len >= sizeof(sockaddr_in)) {
-              sockaddr_in t{};
-              std::memcpy(&t, addr, sizeof(t));
-              uint32_t ip = ntohl(t.sin_addr.s_addr);
-              uint16_t port = ntohs(t.sin_port);
-              if ((ip & 0xFF000000u) != 0x7F000000u &&
-                  (port == 80 || port == 443 || port == 9933 || port == 8080)) {
-                LOGI("Redirect port=%u -> 127.0.0.1:9933", port);
-                t.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-                t.sin_port = htons(9933);
+          extern "C" int connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
+            connect_t fn = get_real_connect();
+            if (addr && addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
+              struct sockaddr_in target;
+              std::memcpy(&target, addr, sizeof(target));
+              uint32_t ip_host = ntohl(target.sin_addr.s_addr);
+              uint16_t port_host = ntohs(target.sin_port);
+              if ((ip_host & 0xFF000000u) != 0x7F000000u &&
+                  (port_host == 9933 || port_host == 80 || port_host == 443 || port_host == 8080)) {
+                char old_ip[INET_ADDRSTRLEN] = {0};
+                inet_ntop(AF_INET, &target.sin_addr, old_ip, sizeof(old_ip));
+                target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                LOGI("Redirected %s:%u -> 127.0.0.1:%u", old_ip, port_host, port_host);
                 if (fn) {
-                  return fn(fd, reinterpret_cast<sockaddr*>(&t), sizeof(t));
+                  return fn(sockfd, reinterpret_cast<const struct sockaddr*>(&target), sizeof(target));
                 }
               }
             }
-            return fn ? fn(fd, addr, len) : -1;
+            if (fn) {
+              return fn(sockfd, addr, addrlen);
+            }
+            return -1;
           }
 
-          static int patch_got(dl_phdr_info* info, size_t, void*) {
-            if (!info->dlpi_name || std::strstr(info->dlpi_name, "sf2_redirect.so")) {
-              return 0;
-            }
-            const ElfW(Dyn)* dyn = nullptr;
-            for (int i = 0; i < info->dlpi_phnum; ++i) {
-              if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
-                dyn = reinterpret_cast<const ElfW(Dyn)*>(info->dlpi_addr + info->dlpi_phdr[i].p_offset);
-                break;
-              }
-            }
-            if (!dyn) return 0;
-
-            const ElfW(Rela)* rela = nullptr;
-            size_t sz = 0;
-            const ElfW(Sym)* sym = nullptr;
-            const char* str = nullptr;
-            for (auto* d = dyn; d->d_tag != DT_NULL; ++d) {
-              if (d->d_tag == DT_JMPREL) rela = reinterpret_cast<const ElfW(Rela)*>(info->dlpi_addr + d->d_un.d_ptr);
-              else if (d->d_tag == DT_PLTRELSZ) sz = d->d_un.d_val;
-              else if (d->d_tag == DT_SYMTAB) sym = reinterpret_cast<const ElfW(Sym)*>(info->dlpi_addr + d->d_un.d_ptr);
-              else if (d->d_tag == DT_STRTAB) str = reinterpret_cast<const char*>(info->dlpi_addr + d->d_un.d_ptr);
-            }
-            if (!rela || !sym || !str) return 0;
-
-            size_t pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-            for (size_t i = 0; i < sz / sizeof(ElfW(Rela)); ++i) {
-              if (std::strcmp(str + sym[ELF64_R_SYM(rela[i].r_info)].st_name, "connect") == 0) {
-                auto* entry = reinterpret_cast<uintptr_t*>(info->dlpi_addr + rela[i].r_offset);
-                auto repl = reinterpret_cast<uintptr_t>(&hooked_connect);
-                if (entry && *entry != repl) {
-                  if (!real_connect && *entry != 0) {
-                    real_connect = reinterpret_cast<connect_t>(*entry);
-                  }
-                  uintptr_t p = reinterpret_cast<uintptr_t>(entry) & ~(pg - 1);
-                  if (mprotect(reinterpret_cast<void*>(p), pg, PROT_READ | PROT_WRITE) == 0) {
-                    *entry = repl;
-                    mprotect(reinterpret_cast<void*>(p), pg, PROT_READ);
-                  }
-                }
-              }
-            }
-            return 0;
-          }
-
-          __attribute__((constructor)) static void init_hook() {
+          __attribute__((constructor))
+          static void init_hook() {
             get_real_connect();
-            dl_iterate_phdr(patch_got, nullptr);
-            LOGI("SF2PS redirect hook loaded -> 127.0.0.1:9933");
+            LOGI("SF2PS redirect hook loaded -> 127.0.0.1");
           }
 
           extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
@@ -143,38 +99,18 @@ jobs:
           EOF
 
       - name: Build with ndk-build
-        run: |
-          ndk-build \
-            -C "$GITHUB_WORKSPACE/client" \
-            NDK_PROJECT_PATH="$GITHUB_WORKSPACE/client" \
-            APP_BUILD_SCRIPT="$GITHUB_WORKSPACE/client/jni/Android.mk" \
-            NDK_APPLICATION_MK="$GITHUB_WORKSPACE/client/jni/Application.mk" \
-            APP_PLATFORM=android-21
+        run: ndk-build -C "$GITHUB_WORKSPACE/client" NDK_PROJECT_PATH="$GITHUB_WORKSPACE/client" APP_BUILD_SCRIPT="$GITHUB_WORKSPACE/client/jni/Android.mk"
 
-      - name: Find built so
-        run: find "$GITHUB_WORKSPACE" -name "libsf2_redirect.so" -maxdepth 6
+      - name: Patch libmain.so if present
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/libmain.so" ]; then
+            patchelf --add-needed libsf2_redirect.so "$GITHUB_WORKSPACE/libmain.so"
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: sf2_redirect_arm64
-          if-no-files-found: error
-          path: "**/libsf2_redirect.so"
-
-      - name: Link libsf2_redirect.so into libmain.so
-        run: |
-          sudo apt-get update && sudo apt-get install -y patchelf binutils
-          SO_PATH=$(find "$GITHUB_WORKSPACE" -name "libsf2_redirect.so" -maxdepth 6 | head -n 1)
-          echo "Found SO: $SO_PATH"
-          patchelf --set-rpath '$ORIGIN' "$GITHUB_WORKSPACE/libmain.so"
-          if ! readelf -d "$GITHUB_WORKSPACE/libmain.so" | grep -q "libsf2_redirect.so"; then
-            patchelf --add-needed libsf2_redirect.so "$GITHUB_WORKSPACE/libmain.so"
-          fi
-          readelf -d "$GITHUB_WORKSPACE/libmain.so" | grep NEEDED
-
-      - name: Upload patched libmain
-        uses: actions/upload-artifact@v4
-        with:
-          name: libmain_patched
-          if-no-files-found: error
-          path: libmain.so
+          path: |
+            client/libs/arm64-v8a/libsf2_redirect.so
+            libmain.so
